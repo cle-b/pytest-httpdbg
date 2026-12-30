@@ -147,22 +147,21 @@ def pytest_configure(config):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item: pytest.Item, nextitem: Optional[pytest.Item]):
     if item.config.option.httpdbg:
-        with httprecord(
-            initiators=item.config.option.httpdbg_initiator, multiprocess=False
-        ) as records:
-            # the record of the http requests has been enable using a pytest command line argument
-            # -> first, we stash the path to the log file
-            httpdbg_dir = item.config.option.httpdbg_dir
-            if httpdbg_dir:
-                os.makedirs(httpdbg_dir, exist_ok=True)
+        # the record of the http requests has been enable using a pytest command line argument
+        # -> first, we stash the path to the log file
+        httpdbg_dir = item.config.option.httpdbg_dir
+        if httpdbg_dir:
+            os.makedirs(httpdbg_dir, exist_ok=True)
 
-                filename = os.path.join(
-                    httpdbg_dir, safe_test_name_for_filename(item.nodeid)
-                )
-                item.stash[httpdbg_record_filename] = filename
+            filename = os.path.join(
+                httpdbg_dir, safe_test_name_for_filename(item.nodeid)
+            )
+            item.stash[httpdbg_record_filename] = filename
 
+        try:
             yield
-
+        finally:
+            records = item.session.httpdbg_records
             # the record of the http requests has been enable using a pytest command line argument
             # -> we create a human readable file that contains all the HTTP requests recorded
             if httpdbg_record_filename in item.stash:
@@ -172,14 +171,17 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: Optional[pytest.Item]):
                     f.write(f"# {item.nodeid}\n\n")
                     for record in records:
                         f.write(f"{record_to_md(record, records.initiators)}\n")
+
+            records.reset()
     else:
         yield
 
 
-# Allure mode: HTTP requests are recorded throughout the entire session and
-# saved in the Allure report at the test level.
+# HTTP requests are recorded throughout the entire session so initiator
+# packages imported during test collection are hooked, then saved and
+# reset at the test level.
 def pytest_sessionstart(session):
-    if session.config.option.httpdbg_allure:
+    if session.config.option.httpdbg or session.config.option.httpdbg_allure:
         session.httpdbg_recorder = httprecord(
             initiators=session.config.option.httpdbg_initiator,
             multiprocess=False,
@@ -188,7 +190,7 @@ def pytest_sessionstart(session):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    if session.config.option.httpdbg_allure:
+    if hasattr(session, "httpdbg_recorder"):
         session.httpdbg_recorder.__exit__(None, None, None)
 
 
