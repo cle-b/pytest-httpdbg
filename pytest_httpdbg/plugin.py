@@ -1,14 +1,64 @@
 import glob
+import inspect
 import os
+import sys
 import time
+from contextlib import contextmanager
 from typing import Optional
 
 import pytest
 
 from httpdbg import httprecord
 from httpdbg.export import generate_html
+from httpdbg.hooks.generic import list_callables_from_module
 
 httpdbg_record_filename = pytest.StashKey[str]()
+
+
+def is_initiator_module(module_name, initiators):
+    return any(
+        module_name == initiator or module_name.startswith(f"{initiator}.")
+        for initiator in initiators
+    )
+
+
+@contextmanager
+def hook_imported_initiators(records, initiators):
+    # httpdbg only hooks initiator modules when they are imported inside the
+    # httprecord context, whereas pytest imports test modules (and their
+    # initiators) during collection. Hook already imported initiator modules too
+    # and restore them when leaving the context.
+    saved_attrs = []
+    if initiators:
+        for name, module in list(sys.modules.items()):
+            if module is not None and is_initiator_module(name, initiators):
+                saved_attrs.extend(
+                    (module, key, value) for key, value in vars(module).items()
+                )
+                for value in list(vars(module).values()):
+                    if inspect.isclass(value) and value.__module__ == name:
+                        saved_attrs.extend(
+                            (value, key, attr_value)
+                            for key, attr_value in vars(value).items()
+                        )
+                list_callables_from_module(records, name)
+
+    try:
+        yield
+    finally:
+        for obj, key, original in saved_attrs:
+            current = getattr(obj, key, None)
+            if current is not original and hasattr(current, "__httpdbg__"):
+                setattr(obj, key, original)
+
+
+@contextmanager
+def httpdbg_record(initiators):
+    with (
+        httprecord(initiators=initiators, multiprocess=False) as records,
+        hook_imported_initiators(records, initiators),
+    ):
+        yield records
 
 
 def safe_test_name_for_filename(nodeid):
@@ -147,9 +197,7 @@ def pytest_configure(config):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item: pytest.Item, nextitem: Optional[pytest.Item]):
     if item.config.option.httpdbg:
-        with httprecord(
-            initiators=item.config.option.httpdbg_initiator, multiprocess=False
-        ) as records:
+        with httpdbg_record(item.config.option.httpdbg_initiator) as records:
             # the record of the http requests has been enable using a pytest command line argument
             # -> first, we stash the path to the log file
             httpdbg_dir = item.config.option.httpdbg_dir
@@ -180,9 +228,8 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: Optional[pytest.Item]):
 # saved in the Allure report at the test level.
 def pytest_sessionstart(session):
     if session.config.option.httpdbg_allure:
-        session.httpdbg_recorder = httprecord(
-            initiators=session.config.option.httpdbg_initiator,
-            multiprocess=False,
+        session.httpdbg_recorder = httpdbg_record(
+            session.config.option.httpdbg_initiator
         )
         session.httpdbg_records = session.httpdbg_recorder.__enter__()
 
